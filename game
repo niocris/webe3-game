@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract CryptoRPS {
+    
+    // Перечисление для выбора игрока
+    enum Choice { None, Rock, Paper, Scissors }
+
+    // Структура для хранения информации об игре
+    struct Game {
+        address payable player1;
+        address payable player2;
+        uint256 betAmount;
+        bytes32 p1Commit; // Хэш выбора Игрока 1 (Commit)
+        bytes32 p2Commit; // Хэш выбора Игрока 2 (Commit)
+        Choice p1Reveal; // Раскрытый выбор Игрока 1 (Reveal)
+        Choice p2Reveal; // Раскрытый выбор Игрока 2 (Reveal)
+        bool isActive;
+        bool isSettled;
+    }
+
+    // Хранилище всех игр, ключ - ID игры (просто увеличивающийся счетчик)
+    mapping(uint256 => Game) public games;
+    uint256 public nextGameId = 1;
+
+    // События для отслеживания действий
+    event GameCreated(uint256 gameId, address indexed player1, uint256 betAmount);
+    event PlayerJoined(uint256 gameId, address indexed player2);
+    event GameSettled(uint256 gameId, address winner, uint256 prize);
+
+    // =========================================================================
+    //                            ПОМОЩНИК / БЕЗОПАСНОСТЬ
+    // =========================================================================
+
+    // Модификаторы для проверки условий
+    modifier gameExists(uint256 _gameId) {
+        require(games[_gameId].isActive, "Game does not exist.");
+        _;
+    }
+
+    modifier onlyInGame(uint256 _gameId) {
+        require(
+            msg.sender == games[_gameId].player1 || msg.sender == games[_gameId].player2,
+            "Not a player in this game."
+        );
+        _;
+    }
+
+    // =========================================================================
+    //                                ФУНКЦИИ ИГРЫ
+    // =========================================================================
+
+    /**
+     * @notice Создает новую игру и делает ставку.
+     * @dev Игрок 1 вносит ставку и отправляет хэш своего выбора.
+     * @param _p1Commit Хэш выбора Игрока 1: keccak256(abi.encodePacked(choice, salt))
+     */
+    function createGame(bytes32 _p1Commit) public payable {
+        require(msg.value > 0, "Bet amount must be greater than zero.");
+
+        uint256 gameId = nextGameId;
+        
+        games[gameId] = Game({
+            player1: payable(msg.sender),
+            player2: payable(address(0)),
+            betAmount: msg.value,
+            p1Commit: _p1Commit,
+            p2Commit: 0,
+            p1Reveal: Choice.None,
+            p2Reveal: Choice.None,
+            isActive: true,
+            isSettled: false
+        });
+        
+        nextGameId++;
+        emit GameCreated(gameId, msg.sender, msg.value);
+    }
+
+    /**
+     * @notice Позволяет Игроку 2 присоединиться к игре.
+     * @dev Игрок 2 вносит ставку, равную ставке Игрока 1, и отправляет хэш своего выбора.
+     * @param _gameId ID игры.
+     * @param _p2Commit Хэш выбора Игрока 2.
+     */
+    function joinGame(uint256 _gameId, bytes32 _p2Commit) public payable gameExists(_gameId) {
+        Game storage game = games[_gameId];
+        
+        require(game.player2 == address(0), "Game is already full.");
+        require(msg.sender != game.player1, "Cannot play against yourself.");
+        require(msg.value == game.betAmount, "Must match player 1's bet amount.");
+
+        game.player2 = payable(msg.sender);
+        game.p2Commit = _p2Commit;
+        
+        emit PlayerJoined(_gameId, msg.sender);
+    }
+
+    /**
+     * @notice Раскрывает выбор игрока после того, как оба сделали commit.
+     * @param _gameId ID игры.
+     * @param _choice Выбор игрока (1: Камень, 2: Бумага, 3: Ножницы).
+     * @param _salt Секретное число (salt), использованное для создания хэша.
+     */
+    function revealChoice(uint256 _gameId, Choice _choice, uint256 _salt) public onlyInGame(_gameId) {
+        Game storage game = games[_gameId];
+        
+        require(game.player2 != address(0), "Game is not yet full.");
+        require(uint256(_choice) >= 1 && uint256(_choice) <= 3, "Invalid choice.");
+
+        // Проверка: соответствует ли раскрытый выбор ранее отправленному хэшу (commit)
+        bytes32 commitment = keccak256(abi.encodePacked(_choice, _salt));
+
+        if (msg.sender == game.player1) {
+            require(commitment == game.p1Commit, "P1 Commit/Reveal mismatch.");
+            require(game.p1Reveal == Choice.None, "P1 already revealed.");
+            game.p1Reveal = _choice;
+        } else if (msg.sender == game.player2) {
+            require(commitment == game.p2Commit, "P2 Commit/Reveal mismatch.");
+            require(game.p2Reveal == Choice.None, "P2 already revealed.");
+            game.p2Reveal = _choice;
+        }
+
+        // Если оба игрока раскрыли свой выбор, определяем победителя и переводим средства.
+        if (game.p1Reveal != Choice.None && game.p2Reveal != Choice.None) {
+            _settleGame(_gameId);
+        }
+    }
+
+    /**
+     * @notice Внутренняя функция для определения победителя и перевода средств.
+     */
+    function _settleGame(uint256 _gameId) internal {
+        Game storage game = games[_gameId];
+        require(!game.isSettled, "Game already settled.");
+        
+        Choice p1 = game.p1Reveal;
+        Choice p2 = game.p2Reveal;
+
+        address payable winner;
+        uint256 prize = game.betAmount * 2; // Общий банк
+
+        // Логика Камень (1), Ножницы (2), Бумага (3) - (3-1=2, 1-2=-1, 2-3=-1)
+        if (p1 == p2) {
+            // Ничья: возврат ставок
+            game.player1.transfer(game.betAmount);
+            game.player2.transfer(game.betAmount);
+            winner = payable(address(0)); // Нулевой адрес означает ничью
+        } else if (
+            (p1 == Choice.Rock && p2 == Choice.Scissors) || // Камень бьет Ножницы
+            (p1 == Choice.Scissors && p2 == Choice.Paper) || // Ножницы бьют Бумагу
+            (p1 == Choice.Paper && p2 == Choice.Rock)        // Бумага бьет Камень
+        ) {
+            // Победил Игрок 1
+            winner = game.player1;
+            winner.transfer(prize);
+        } else {
+            // Победил Игрок 2
+            winner = game.player2;
+            winner.transfer(prize);
+        }
+
+        game.isActive = false;
+        game.isSettled = true;
+        emit GameSettled(_gameId, winner, prize);
+    }
+}
